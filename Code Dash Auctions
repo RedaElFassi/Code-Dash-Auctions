@@ -1,0 +1,253 @@
+# -*- coding: utf-8 -*-
+# =======================================================
+# Auctions Dashboard — Outright / Spread (Bond1 − Bond2)
+# - 2 dropdowns (Bond 1, Bond 2 optionnel) + 1 dropdown (Auction dates)
+# - Si 2 bonds: spread sur **les 2 DataFrames** renvoyées par get_data:
+#       levels_spread_pct/bps  et  cod_spread_pct/bps
+# - Affichage actuel: figures basées sur la CoD
+#       • Outright -> %   • Spread -> bps (×100)
+# - Bloc main: impression des URLs + ouverture navigateur
+# =======================================================
+
+from typing import Optional, Dict, Any
+import io, base64, socket, webbrowser
+
+import pandas as pd
+import plotly.graph_objects as go
+
+import dash
+from dash import Dash, dcc, html, Input, Output
+
+# ---------------------------------------------------------------------
+# >>>> Ces objets/fonctions DOIVENT exister dans ton kernel <<<<
+# Isins_dict: Dict[str, str]
+# Dates_dict: Dict[str, list]     # liste de datetime.date / datetime
+# def get_data(isin: str, days_higher: list) -> tuple[pd.DataFrame, pd.DataFrame]
+#     # -> (df_levels_pct, df_cod_pct)
+# def plot_intraday_data(df: pd.DataFrame, desired_nb_ticks: int = 20,
+#                        auction_time_position: int = 110) -> go.Figure
+# def plot_interval_boxplot(df: pd.DataFrame, interval: int = 10) -> matplotlib.figure.Figure
+# ---------------------------------------------------------------------
+
+APP_TITLE = "Auctions — Outright / Spread"
+GRAPH_WRAPPER_STYLE = {"width": "88%", "margin": "0 auto"}
+FIG_HEIGHT = 600
+
+app: Dash = dash.Dash(__name__, suppress_callback_exceptions=True)
+app.title = APP_TITLE
+
+# =========================
+# UI
+# =========================
+app.layout = html.Div([
+    html.H2("📊 Auctions Dashboard", style={"marginBottom": "6px"}),
+
+    # Ligne 1 : Bond 1 & Bond 2
+    html.Div([
+        html.Div([
+            html.Label("Bond 1"),
+            dcc.Dropdown(
+                id="bond1",
+                options=[{"label": k, "value": k} for k in sorted(Isins_dict.keys())],
+                placeholder="Choisir un bond…",
+                clearable=True
+            ),
+        ], style={"display":"inline-block","minWidth":"360px","marginRight":"12px"}),
+
+        html.Div([
+            html.Label("Bond 2 (optionnel — spread)"),
+            dcc.Dropdown(
+                id="bond2",
+                options=[{"label": k, "value": k} for k in sorted(Isins_dict.keys())],
+                placeholder="Choisir un bond… (facultatif)",
+                clearable=True
+            ),
+        ], style={"display":"inline-block","minWidth":"360px"}),
+    ], style={"marginBottom":"10px"}),
+
+    # Ligne 2 : Auction dates bucket
+    html.Div([
+        html.Label("Auction dates"),
+        dcc.Dropdown(
+            id="auction_key",
+            options=[{"label": k, "value": k} for k in sorted(Dates_dict.keys())],
+            placeholder="Choisir un groupe de dates d’enchères…",
+            clearable=False
+        ),
+    ], style={"marginBottom":"12px","maxWidth":"740px"}),
+
+    # Bandeau d'info
+    html.Div(id="mode-info", style={
+        "background":"#f4f6fb","border":"1px solid #e2e6f2","padding":"8px 12px",
+        "borderRadius":"8px","margin":"8px 0","fontSize":"13px"
+    }),
+
+    # Figures
+    html.Div([
+        dcc.Graph(id="fig_intraday", config={"displaylogo": False}, style={"height": f"{FIG_HEIGHT}px"}),
+    ], style=GRAPH_WRAPPER_STYLE),
+
+    html.Div([
+        dcc.Graph(id="fig_box", config={"displaylogo": False}, style={"height": f"{FIG_HEIGHT}px"}),
+    ], style=GRAPH_WRAPPER_STYLE),
+])
+
+# =========================
+# Helpers
+# =========================
+def _compute_all(
+    bond1_name: Optional[str],
+    bond2_name: Optional[str],
+    auction_key: Optional[str]
+) -> Dict[str, Any]:
+    """
+    Calcule toutes les variantes:
+      - outright en % (levels & CoD)
+      - spread (Bond1 − Bond2) en % et en bps (×100) pour levels & CoD
+    Retourne un dict avec les clés :
+      'levels_pct', 'levels_spread_pct', 'levels_spread_bps',
+      'cod_pct',    'cod_spread_pct',    'cod_spread_bps',
+      'mode', 'ylab_levels', 'ylab_cod'
+    """
+    out: Dict[str, Any] = {
+        "levels_pct": None, "levels_spread_pct": None, "levels_spread_bps": None,
+        "cod_pct": None,    "cod_spread_pct": None,    "cod_spread_bps": None,
+        "mode": "outright", "ylab_levels": "Outright (%)", "ylab_cod": "Outright (%)",
+    }
+    if not bond1_name or not auction_key:
+        return out
+
+    days = Dates_dict.get(auction_key, [])
+    isin1 = Isins_dict.get(bond1_name)
+    levels1, cod1 = get_data(isin1, days)
+    levels1 = levels1.apply(pd.to_numeric, errors="coerce")
+    cod1    = cod1.apply(pd.to_numeric,    errors="coerce")
+
+    if not bond2_name:
+        out["levels_pct"] = levels1
+        out["cod_pct"]    = cod1
+        return out
+
+    # ----- SPREAD -----
+    out["mode"] = "spread"
+    isin2 = Isins_dict.get(bond2_name)
+    levels2, cod2 = get_data(isin2, days)
+    levels2 = levels2.apply(pd.to_numeric, errors="coerce")
+    cod2    = cod2.apply(pd.to_numeric,    errors="coerce")
+
+    # Alignement (index = minutes, colonnes = dates)
+    levels1, levels2 = levels1.align(levels2, join="inner", axis=0)
+    levels1, levels2 = levels1.align(levels2, join="inner", axis=1)
+    cod1, cod2       = cod1.align(cod2,     join="inner", axis=0)
+    cod1, cod2       = cod1.align(cod2,     join="inner", axis=1)
+
+    # Spreads
+    levels_spread_pct = levels1 - levels2
+    cod_spread_pct    = cod1    - cod2
+
+    out["levels_spread_pct"] = levels_spread_pct
+    out["levels_spread_bps"] = levels_spread_pct * 100.0
+    out["cod_spread_pct"]    = cod_spread_pct
+    out["cod_spread_bps"]    = cod_spread_pct * 100.0
+    out["ylab_levels"]       = "Spread (bps)"
+    out["ylab_cod"]          = "Spread (bps)"
+    return out
+
+def _empty_fig(title: str = "") -> go.Figure:
+    fig = go.Figure().update_layout(template="plotly_white", height=FIG_HEIGHT)
+    if title:
+        fig.update_layout(title=title)
+    return fig
+
+def _get_local_ip() -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = "127.0.0.1"
+    finally:
+        s.close()
+    return ip
+
+# =========================
+# Callbacks
+# =========================
+@app.callback(
+    Output("mode-info","children"),
+    Input("bond1","value"),
+    Input("bond2","value"),
+    Input("auction_key","value"),
+)
+def _update_info(b1, b2, ak):
+    if not b1 or not ak:
+        return "Sélectionne au moins Bond 1 et un groupe de dates."
+    mode = "Spread (Bond1 − Bond2) en bps" if b2 else "Outright en %"
+    days = len(Dates_dict.get(ak, []))
+    return f"Mode: {mode} • Auction bucket: “{ak}” ({days} date(s))."
+
+@app.callback(
+    Output("fig_intraday","figure"),
+    Output("fig_box","figure"),
+    Input("bond1","value"),
+    Input("bond2","value"),
+    Input("auction_key","value"),
+    prevent_initial_call=False
+)
+def _update_figs(b1, b2, ak):
+    res = _compute_all(b1, b2, ak)
+
+    # Choix des DF pour l'affichage actuel (CoD)
+    if res["mode"] == "spread":
+        df_cod = res["cod_spread_bps"]    # spread en bps pour l'affichage
+        ylab   = res["ylab_cod"]
+    else:
+        df_cod = res["cod_pct"]           # outright en % pour l'affichage
+        ylab   = res["ylab_cod"]
+
+    if df_cod is None or (isinstance(df_cod, pd.DataFrame) and df_cod.empty):
+        empty = _empty_fig("Aucune donnée à afficher.")
+        return empty, empty
+
+    # 1) Plot intraday via ta fonction Plotly
+    try:
+        fig1 = plot_intraday_data(df_cod, desired_nb_ticks=20, auction_time_position=110)
+        fig1.update_layout(yaxis_title=ylab, template="plotly_white", height=FIG_HEIGHT)
+    except Exception as e:
+        fig1 = _empty_fig(f"plot_intraday_data error: {e}")
+
+    # 2) Boxplots (ta figure Matplotlib → image dans Plotly)
+    try:
+        fig_mpl = plot_interval_boxplot(df_cod, interval=10)
+        buf = io.BytesIO()
+        fig_mpl.savefig(buf, format="png", bbox_inches="tight", dpi=150)
+        buf.seek(0)
+        img_b64 = "data:image/png;base64," + base64.b64encode(buf.read()).decode("ascii")
+        fig2 = go.Figure()
+        fig2.add_layout_image(dict(
+            source=img_b64, x=0, y=1, xref="paper", yref="paper",
+            sizex=1, sizey=1, xanchor="left", yanchor="top", layer="above"
+        ))
+        fig2.update_xaxes(visible=False); fig2.update_yaxes(visible=False)
+        fig2.update_layout(template="plotly_white", height=FIG_HEIGHT, margin=dict(l=20,r=20,t=20,b=20))
+    except Exception as e:
+        fig2 = _empty_fig(f"plot_interval_boxplot error: {e}")
+
+    return fig1, fig2
+
+# =========================
+# Main — launch (même style que ton exemple)
+# =========================
+if __name__ == "__main__":
+    host, port = "0.0.0.0", 8062  # change le port si besoin
+    local_ip = _get_local_ip()
+    print("\n================= SHARE THIS =================")
+    print(f"Local (you) : http://localhost:{port}")
+    print(f"LAN (team)  : http://{local_ip}:{port}")
+    print("==============================================\n")
+    try:
+        webbrowser.open(f"http://localhost:{port}")
+    except Exception:
+        pass
+    app.run_server(host=host, port=port, debug=False)
+
