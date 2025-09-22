@@ -1,0 +1,343 @@
+# -*- coding: utf-8 -*-
+# =======================================================
+# Auctions Dashboard — Outright / Spread (Bond1 − Bond2)
+# - Outright: on trace la 2e DF de get_data (change-of-day en bps)
+# - Spread  : (levels1% − levels2%) → change-of-day par jour → ×100 bps
+# - Checklist des dates (cochée = EXCLUE des graphs)
+# - Input minutes pour l'heure d'enchère (09:00 + minutes)
+# - AUCUNE variable réutilisée/écrasée: noms explicites partout
+# =======================================================
+
+from typing import Optional, Dict, Any, List, Tuple
+import io, base64, socket, webbrowser
+
+import pandas as pd
+import plotly.graph_objects as go
+
+import dash
+from dash import Dash, dcc, html, Input, Output, State, callback
+
+# ---------------------------------------------------------------------
+# Objets/fonctions attendus dans l'environnement :
+# Isins_dict: Dict[str, str]
+# Dates_dict: Dict[str, List]      # list de dates (date/datetime/str)
+# def get_data(isin: str, days_higher: list) -> Tuple[pd.DataFrame, pd.DataFrame]
+#   # -> (levels_pct, cod_bps)
+# def plot_intraday_data(df: pd.DataFrame, desired_nb_ticks: int = 20,
+#                        auction_time_position: int = 110) -> go.Figure
+# def plot_interval_boxplot(df: pd.DataFrame, interval: int = 10) -> matplotlib.figure.Figure
+# ---------------------------------------------------------------------
+
+APP_TITLE = "Auctions — Outright / Spread"
+GRAPH_WRAPPER_STYLE = {"width": "88%", "margin": "0 auto"}
+FIG_HEIGHT = 620
+
+app: Dash = dash.Dash(__name__, suppress_callback_exceptions=True)
+app.title = APP_TITLE
+
+# =========================
+# UI
+# =========================
+app.layout = html.Div([
+    html.H2("📊 Auctions Dashboard", style={"marginBottom": "6px"}),
+
+    # Ligne 1 : Bond 1 & Bond 2
+    html.Div([
+        html.Div([
+            html.Label("Bond 1"),
+            dcc.Dropdown(
+                id="bond1",
+                options=[{"label": bond_name, "value": bond_name} for bond_name in sorted(Isins_dict.keys())],
+                placeholder="Choisir un bond…",
+                clearable=True
+            ),
+        ], style={"display":"inline-block","minWidth":"360px","marginRight":"12px"}),
+
+        html.Div([
+            html.Label("Bond 2 (optionnel — spread)"),
+            dcc.Dropdown(
+                id="bond2",
+                options=[{"label": bond_name, "value": bond_name} for bond_name in sorted(Isins_dict.keys())],
+                placeholder="Choisir un bond… (facultatif)",
+                clearable=True
+            ),
+        ], style={"display":"inline-block","minWidth":"360px"}),
+    ], style={"marginBottom":"10px"}),
+
+    # Ligne 2 : Auction dates bucket
+    html.Div([
+        html.Label("Auction dates"),
+        dcc.Dropdown(
+            id="auction_key",
+            options=[{"label": key, "value": key} for key in sorted(Dates_dict.keys())],
+            placeholder="Choisir un groupe de dates d’enchères…",
+            clearable=False
+        ),
+    ], style={"marginBottom":"8px","maxWidth":"740px"}),
+
+    # Ligne 3 : Exclusions par date (checklist)
+    html.Div(id="exclude-dates-wrap", children=[
+        html.Label("Exclure certaines dates (cocher pour exclure)"),
+        dcc.Checklist(id="exclude_dates", options=[], value=[], inline=True)
+    ], style={"marginBottom":"8px"}),
+
+    # Ligne 4 : Minutes pour heure d'enchère
+    html.Div([
+        html.Label("Minutes après 09:00 pour l'heure d'enchère"),
+        dcc.Input(id="auction_minutes", type="number", min=0, max=480, step=1, value=110, style={"width":"120px","marginLeft":"8px"}),
+        html.Span("  (09:00 + minutes)", style={"color":"#666","marginLeft":"6px"})
+    ], style={"marginBottom":"12px"}),
+
+    # Bandeau d'info
+    html.Div(id="mode-info", style={
+        "background":"#f4f6fb","border":"1px solid #e2e6f2","padding":"8px 12px",
+        "borderRadius":"8px","margin":"8px 0","fontSize":"13px"
+    }),
+
+    # Figures
+    html.Div([
+        dcc.Graph(id="fig_intraday", config={"displaylogo": False}, style={"height": f"{FIG_HEIGHT}px"}),
+    ], style=GRAPH_WRAPPER_STYLE),
+
+    html.Div([
+        dcc.Graph(id="fig_box", config={"displaylogo": False}, style={"height": f"{FIG_HEIGHT}px"}),
+    ], style=GRAPH_WRAPPER_STYLE),
+])
+
+# =========================
+# Helpers — noms explicites, aucune réassignation ambiguë
+# =========================
+def _format_date_label(value) -> str:
+    """Normalise une date (date/datetime/str) en 'YYYY-MM-DD' (str)."""
+    try:
+        if isinstance(value, pd.Timestamp):
+            return value.date().strftime("%Y-%m-%d")
+        if hasattr(value, "strftime"):  # datetime/date
+            return value.strftime("%Y-%m-%d")
+        return pd.to_datetime(value).date().strftime("%Y-%m-%d")
+    except Exception:
+        return str(value)
+
+def _rename_columns_as_labels(source_df: pd.DataFrame) -> pd.DataFrame:
+    """Retourne une COPIE avec colonnes renommées en 'YYYY-MM-DD'."""
+    if source_df is None:
+        return source_df
+    renamed_df = source_df.copy()
+    try:
+        renamed_df.columns = [_format_date_label(col) for col in renamed_df.columns]
+    except Exception:
+        # Si non convertible, on garde tel quel (mais on a encapsulé tout ailleurs)
+        renamed_df = renamed_df.copy()
+    return renamed_df
+
+def _drop_excluded_columns(source_df: Optional[pd.DataFrame], excluded_labels: List[str]) -> Optional[pd.DataFrame]:
+    """Supprime (par copie) les colonnes dont le label est dans excluded_labels."""
+    if source_df is None:
+        return None
+    if not excluded_labels:
+        return source_df.copy()
+    kept_columns = [col for col in source_df.columns if col not in set(excluded_labels)]
+    filtered_df = source_df.loc[:, kept_columns].copy()
+    return filtered_df
+
+def _compute_spread_cod_from_levels(
+    levels1_pct: pd.DataFrame,
+    levels2_pct: pd.DataFrame
+) -> pd.DataFrame:
+    """
+    Calcule le spread CoD (en bps) à partir des LEVELS en %:
+      1) alignement lignes puis colonnes (copie, aucun override)
+      2) spread_pct = levels1_pct - levels2_pct
+      3) pour chaque jour: CoD = col - col.iloc[0]
+      4) bps = CoD * 100
+    """
+    # 1) Alignement lignes (index = minutes)
+    levels1_row_aligned, levels2_row_aligned = levels1_pct.align(levels2_pct, join="inner", axis=0)
+
+    # 2) Alignement colonnes (jours)
+    levels1_fully_aligned, levels2_fully_aligned = levels1_row_aligned.align(levels2_row_aligned, join="inner", axis=1)
+
+    # 3) Spread en %
+    spread_levels_pct = levels1_fully_aligned - levels2_fully_aligned
+
+    # 4) CoD par jour → bps
+    cod_bps_series_by_day: Dict[str, pd.Series] = {}
+    for day_label in spread_levels_pct.columns:
+        column_series: pd.Series = pd.to_numeric(spread_levels_pct[day_label], errors="coerce")
+        if column_series.empty or pd.isna(column_series.iloc[0]):
+            cod_bps_series = column_series * float("nan")
+        else:
+            cod_pct_series = column_series - column_series.iloc[0]
+            cod_bps_series = cod_pct_series * 100.0
+        cod_bps_series_by_day[day_label] = cod_bps_series
+
+    spread_cod_bps_df = pd.DataFrame(cod_bps_series_by_day, index=spread_levels_pct.index)
+    return spread_cod_bps_df
+
+def _empty_fig(title: str = "") -> go.Figure:
+    fig = go.Figure().update_layout(template="plotly_white", height=FIG_HEIGHT)
+    if title:
+        fig.update_layout(title=title)
+    return fig
+
+def _mpl_to_plotly_image(mpl_fig) -> go.Figure:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # noqa: F401
+    buffer = io.BytesIO()
+    mpl_fig.savefig(buffer, format="png", bbox_inches="tight", dpi=150)
+    buffer.seek(0)
+    img_b64 = "data:image/png;base64," + base64.b64encode(buffer.read()).decode("ascii")
+    fig = go.Figure()
+    fig.add_layout_image(dict(
+        source=img_b64, x=0, y=1, xref="paper", yref="paper",
+        sizex=1, sizey=1, xanchor="left", yanchor="top", layer="above"
+    ))
+    fig.update_xaxes(visible=False); fig.update_yaxes(visible=False)
+    fig.update_layout(template="plotly_white", height=FIG_HEIGHT, margin=dict(l=20,r=20,t=20,b=20))
+    return fig
+
+def _get_local_ip() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        ip_addr = sock.getsockname()[0]
+    except Exception:
+        ip_addr = "127.0.0.1"
+    finally:
+        sock.close()
+    return ip_addr
+
+# =========================
+# Callbacks
+# =========================
+@callback(
+    Output("exclude_dates", "options"),
+    Output("exclude_dates", "value"),
+    Input("auction_key", "value"),
+    prevent_initial_call=False
+)
+def populate_exclusion_checklist(selected_auction_key: Optional[str]):
+    """
+    Remplit la checklist à partir des dates de l'auction sélectionnée.
+    Valeur = [] par défaut (aucune exclusion).
+    """
+    if not selected_auction_key:
+        return [], []
+    all_days = Dates_dict.get(selected_auction_key, []) or []
+    day_labels = [_format_date_label(day) for day in all_days]
+    options = [{"label": label, "value": label} for label in day_labels]
+    return options, []  # aucune exclusion au départ
+
+@callback(
+    Output("mode-info","children"),
+    Input("bond1","value"),
+    Input("bond2","value"),
+    Input("auction_key","value"),
+    Input("exclude_dates","value"),
+    Input("auction_minutes","value"),
+)
+def update_info_banner(bond1_name, bond2_name, auction_key, excluded_labels, auction_minutes):
+    display_mode = "Spread (Bond1 − Bond2) en bps" if bond2_name else "Outright (CoD) en bps"
+    minutes_after_9 = int(auction_minutes) if auction_minutes is not None else 110
+    if not bond1_name or not auction_key:
+        return f"Sélectionne au moins Bond 1 et un groupe de dates. Heure enchère: 09:00 + {minutes_after_9} min."
+    total_days = len(Dates_dict.get(auction_key, []) or [])
+    excluded_count = len(excluded_labels or [])
+    active_days = total_days - excluded_count
+    return f"Mode: {display_mode} • Auction bucket: “{auction_key}” ({active_days}/{total_days} dates actives) • Heure enchère: 09:00 + {minutes_after_9} min."
+
+@callback(
+    Output("fig_intraday","figure"),
+    Output("fig_box","figure"),
+    Input("bond1","value"),
+    Input("bond2","value"),
+    Input("auction_key","value"),
+    Input("exclude_dates","value"),
+    Input("auction_minutes","value"),
+    prevent_initial_call=False
+)
+def update_figures(
+    bond1_name: Optional[str],
+    bond2_name: Optional[str],
+    auction_key: Optional[str],
+    excluded_day_labels: Optional[List[str]],
+    auction_minutes: Optional[int]
+):
+    minutes_after_9 = int(auction_minutes) if auction_minutes is not None else 110
+    empty = _empty_fig("Aucune donnée à afficher.")
+
+    if not bond1_name or not auction_key:
+        return empty, empty
+
+    # 1) Récupération des jours + labels
+    selected_days_raw = (Dates_dict.get(auction_key, []) or []).copy()
+    selected_day_labels = [_format_date_label(day) for day in selected_days_raw]
+    excluded_set = set(excluded_day_labels or [])
+
+    # 2) Bond 1 — get_data
+    isin_bond1 = Isins_dict.get(bond1_name)
+    levels_bond1_pct_raw, cod_bond1_bps_raw = get_data(isin_bond1, selected_days_raw)
+
+    # 3) Normalisation des colonnes et conversion numérique
+    levels_bond1_pct_cols = _rename_columns_as_labels(levels_bond1_pct_raw.apply(pd.to_numeric, errors="coerce"))
+    cod_bond1_bps_cols    = _rename_columns_as_labels(cod_bond1_bps_raw.apply(pd.to_numeric,    errors="coerce"))
+
+    # 4) Exclusions (copie)
+    levels_bond1_pct = _drop_excluded_columns(levels_bond1_pct_cols, list(excluded_set))
+    cod_bond1_bps    = _drop_excluded_columns(cod_bond1_bps_cols,    list(excluded_set))
+
+    # 5) Mode outright vs spread
+    if not bond2_name:
+        # OUTRIGHT: on affiche directement la CoD (bps) de Bond1
+        final_cod_bps_df = cod_bond1_bps.copy()
+        y_axis_label = "Change-of-day (bps)"
+    else:
+        # SPREAD: partir des LEVELS en %, faire (l1-l2) puis CoD*100
+        isin_bond2 = Isins_dict.get(bond2_name)
+        levels_bond2_pct_raw, _ = get_data(isin_bond2, selected_days_raw)
+        levels_bond2_pct_cols = _rename_columns_as_labels(levels_bond2_pct_raw.apply(pd.to_numeric, errors="coerce"))
+        levels_bond2_pct = _drop_excluded_columns(levels_bond2_pct_cols, list(excluded_set))
+
+        # Calcul déterministe du CoD spread en bps
+        final_cod_bps_df = _compute_spread_cod_from_levels(levels_bond1_pct, levels_bond2_pct)
+        y_axis_label = "Spread CoD (bps)"
+
+    # 6) Vérification
+    if final_cod_bps_df is None or final_cod_bps_df.empty:
+        return empty, empty
+
+    # 7) Figures (même DF pour les deux)
+    try:
+        intraday_fig = plot_intraday_data(
+            final_cod_bps_df,
+            desired_nb_ticks=20,
+            auction_time_position=minutes_after_9
+        )
+        intraday_fig.update_layout(yaxis_title=y_axis_label, template="plotly_white", height=FIG_HEIGHT)
+    except Exception as err:
+        intraday_fig = _empty_fig(f"plot_intraday_data error: {err}")
+
+    try:
+        mpl_boxplot = plot_interval_boxplot(final_cod_bps_df, interval=10)
+        boxplot_fig = _mpl_to_plotly_image(mpl_boxplot)
+    except Exception as err:
+        boxplot_fig = _empty_fig(f"plot_interval_boxplot error: {err}")
+
+    return intraday_fig, boxplot_fig
+
+# =========================
+# Main — même style (URLs + open browser)
+# =========================
+if __name__ == "__main__":
+    host, port = "0.0.0.0", 8061  # aligne avec ton autre app si tu veux
+    local_ip = _get_local_ip()
+    print("\n================= SHARE THIS =================")
+    print(f"Local (you) : http://localhost:{port}")
+    print(f"LAN (team)  : http://{local_ip}:{port}")
+    print("==============================================\n")
+    try:
+        webbrowser.open(f"http://localhost:{port}")
+    except Exception:
+        pass
+    app.run_server(host=host, port=port, debug=False)
